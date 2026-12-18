@@ -1,0 +1,24 @@
+# 编译产物（用 build.bat 现场生成，不进仓库；发布版见 Releases 里的 exe）
+*.exe
+*.exe.old
+*.dll
+*.pdb
+*.bak
+
+# 运行日志与自检/基准结果（本地输出）
+logs/
+*_result.txt
+
+# 本地测试素材与大文件
+目标效果.mp4
+map*.png
+
+# 第三方参考物与旧版备份
+vba-mapmod/
+废弁旧版/
+
+# VS / 系统垃圾
+.vs/
+*.user
+Thumbs.db
+desktop.ini
