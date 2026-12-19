@@ -40,6 +40,8 @@ namespace MapStitcher
         [DllImport("user32.dll")] public static extern bool AdjustWindowRectEx(ref RECT r, uint style, bool menu, uint exStyle);
         [DllImport("user32.dll")] public static extern IntPtr SetWindowLong(IntPtr h, int index, int dwNewLong);
         [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+        // 只读查询按键当前是否按下：不装钩子、不拦截、不改变任何程序的按键行为
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(
@@ -146,6 +148,52 @@ namespace MapStitcher
                 }
             }
             return new Rectangle(left, top, w, hh);
+        }
+    }
+
+    // =======================================================================
+    //  手柄输入（XInput，只读轮询：不注入、不拦截）
+    // =======================================================================
+    internal static class XInput
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GAMEPAD
+        {
+            public ushort wButtons;
+            public byte bLeftTrigger, bRightTrigger;
+            public short sThumbLX, sThumbLY, sThumbRX, sThumbRY;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct STATE
+        {
+            public uint dwPacketNumber;
+            public GAMEPAD Gamepad;
+        }
+
+        [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")]
+        private static extern int XI14(int idx, ref STATE st);
+        [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")]
+        private static extern int XI910(int idx, ref STATE st);
+
+        private static int api = 0;     // 0=未探测 1=xinput1_4 2=xinput9_1_0 -1=本机没有
+
+        public static bool TryGetState(out STATE st)
+        {
+            st = new STATE();
+            if (api < 0) return false;
+            if (api == 0)
+            {
+                try { XI14(0, ref st); api = 1; }
+                catch (DllNotFoundException) { api = 2; }
+                catch (EntryPointNotFoundException) { api = 2; }
+                catch { api = -1; return false; }
+            }
+            try
+            {
+                int r = api == 1 ? XI14(0, ref st) : XI910(0, ref st);
+                return r == 0;
+            }
+            catch { api = -1; return false; }
         }
     }
 
@@ -460,10 +508,15 @@ namespace MapStitcher
         public string GrabMode = "";
         public long FullGrabMs;
         public string ScanMode = "";
+        // 整帧稠密微调：在细扫确认的落点基础上校准了多少像素、校准后与画布的稠密命中率
+        public int RefineDX, RefineDY;
+        public double RefineRatio;
         // 采样流水线耗时（毫秒）
         public long GrabMs, RgbMs, EngineMs, ExportMs, BitmapMs, TotalMs, WaitMs;
         public DateTime Stamp;
         public string Axis = "";
+        // 本会话帧边缘实际裁掉的黑边宽度（像素）：首帧自动检测，四边分别计算
+        public int TrimL, TrimR, TrimT, TrimB;
     }
 
     // =======================================================================
@@ -512,15 +565,77 @@ namespace MapStitcher
         // 探针搜索：上次匹配主轴方向（1=X 优先, 2=Y 优先, 0=未知）及移动符号
         private int lastAxis = 0;
         private int lastSignX = 1, lastSignY = 1;
+        // 上一次成功落位的步长（同轴同向连续走动时用来在周期纹理的平局里挑出真实位置）
+        private int lastStepAbs = 0;
+        // 4 个方向的「待扫描」标志：对应方向键/手柄按下时置 1，该方向匹配成功时置 0；为 0 的方向不再扫描。
+        // 符号约定与画面位移同号：往左走 → 视野左移 → DX<0 → 左标志
+        private volatile bool dirNeedUp, dirNeedDown, dirNeedLeft, dirNeedRight;
+        // 版本号（V1.0.0.1 起，每次修改最末位 +1）：显示在窗口标题，build.bat 也读它来给 exe 文件名加版本号
+        public const string AppVersion = "1.0.1";
+        // 「存在水波」复选框（参数区下方）：水波晃动会让画面局部像素偏移 ±1px，只有勾上才启用近似拟合
+        //（粗扫容许 1 个探针不符、±1 邻域校正爬坡、宽限拟合、落位稠密微调）；
+        // 不勾 = 画面是静帧：粗扫探针必须全部严格一致 → 直接在候选点细扫 95% 确认，不做任何放宽/近似。
+        public bool HasRipple = false;
+        // 宽限（方向已明确、但画面有动态像素时用）：沿方向射线算完整细扫分，
+        // 最高分 ≥ 对应轴的宽限阈值，且比 20px 外的次优高出 RelaxMargin 才采用（防 48px 周期纹理的假峰）。
+        // 横/纵两个阈值由界面「横向拟合% / 纵向拟合%」分别设置（默认都是 90）：横向走动是真位移处掉分最多的方向。
+        public double RelaxRatioX = 0.90;
+        public double RelaxRatioY = 0.90;
+        public double RelaxMargin = 0.04;
+        public int RelaxMaxStep = 96;
+        // 帧边缘兜底裁边的最小像素数：抓屏区贴到窗口边框时边缘会带纯黑线，不裁掉会在每个落位处留下一条黑缝，
+        // 还会把边角粗扫探针带成"黑点"。实际裁多少由首帧自动检测（四边分别算，见 DetectTrim），
+        // 每边至少裁 EdgeTrim 像素（检测到的黑边更宽就按检测值裁）。这几个像素不参与匹配也不写入画布。
+        public int EdgeTrim = 2;
+        // 首帧自动检测到的四边黑边宽度（0=没测到）
+        private int trimL = 0, trimR = 0, trimT = 0, trimB = 0;
+        // 实际生效的四边裁边宽度：至少 EdgeTrim
+        public int TrimL { get { return Math.Max(EdgeTrim, trimL); } }
+        public int TrimR { get { return Math.Max(EdgeTrim, trimR); } }
+        public int TrimT { get { return Math.Max(EdgeTrim, trimT); } }
+        public int TrimB { get { return Math.Max(EdgeTrim, trimB); } }
+        // 落位稠密微调半径（像素）：细扫确认后，抓到整帧时用整帧像素对画布做稠密比对，
+        // 在这个半径内把整数偏移校准到与画布内容逐像素一致（修正 1~3px 的横向落位漂移）。
+        public int RefineRadius = 6;
+        // 某个偏移该用哪个阈值：横向偏移占优（|dx| ≥ |dy| 且 dx≠0）用横向阈值，其余（纵向/斜向偏纵）用纵向阈值
+        private double RelaxRatioFor(int dx, int dy)
+        {
+            return (dx != 0 && Math.Abs(dx) >= Math.Abs(dy)) ? RelaxRatioX : RelaxRatioY;
+        }
         // 每次粗扫最多测试 480×480 个候选位置
         private const int MAX_COARSE_TESTS = 480 * 480;
+
+        // 只置 1，不清别的方向：按下某方向就把该方向标志置 1，反方向/垂直方向保持原样（不置 0）。
+        // 方向标志只在「该方向的位移匹配成功、合并进画布」时由引擎置 0（见 Place）。
+        // 键一直按着时界面轮询每 15ms 会把该方向再置回 1 → 按住走就持续扫这个方向；
+        // 松手后标志停在 1，直到这个方向被匹配到一次才归 0。4 个方向都是 1 时扫描整个平面（切比雪夫距离由近及远）。
+        public void MarkDirectionPressed(int dx, int dy)
+        {
+            if (dx < 0) dirNeedLeft = true; else if (dx > 0) dirNeedRight = true;
+            if (dy < 0) dirNeedUp = true; else if (dy > 0) dirNeedDown = true;
+        }
+        // 兼容旧调用（自检 / 以前传提示向量的地方）。注意：这里不再改 4 个待扫描标志——
+        // 扫描标志只由 MarkDirectionPressed（按键按下）与 Place（位移合并入画布）两处置位/清零。
+        public void SetInputDirection(int dx, int dy) { }
+        public void ClearDirectionFlags() { dirNeedUp = dirNeedDown = dirNeedLeft = dirNeedRight = false; }
+        public bool DirNeedUp { get { return dirNeedUp; } }
+        public bool DirNeedDown { get { return dirNeedDown; } }
+        public bool DirNeedLeft { get { return dirNeedLeft; } }
+        public bool DirNeedRight { get { return dirNeedRight; } }
+        public string PendingDirText()
+        {
+            string s = (dirNeedLeft ? "←" : "") + (dirNeedRight ? "→" : "") + (dirNeedUp ? "↑" : "") + (dirNeedDown ? "↓" : "");
+            return s.Length == 0 ? "无" : s;
+        }
 
         public void Reset()
         {
             canvas = null; covered = null; conflict = null;
             originX = originY = 0; lastX = lastY = -1; frameIndex = 0;
             LastExportX = LastExportY = 0;
-            lastAxis = 0; lastSignX = 1; lastSignY = 1;
+            lastAxis = 0; lastSignX = 1; lastSignY = 1; lastStepAbs = 0;
+            trimL = trimR = trimT = trimB = 0;   // 下次采集首帧重新检测黑边
+            ClearDirectionFlags();
             coveredCount = 0;
             bbX0 = bbY0 = int.MaxValue; bbX1 = bbY1 = -1;
         }
@@ -541,12 +656,29 @@ namespace MapStitcher
         // 一次采样要取多少点：粗扫 (N+4) + 细扫 (50N)
         public int ProbeTotal { get { return Math.Max(1, ProbeCount) + 4 + FineMultiple * Math.Max(1, ProbeCount); } }
 
-        // 有效像素掩码（遮罩区置 0），只在遮罩/尺寸变化时重建
+        // 有效像素掩码（遮罩区置 0），只在遮罩/尺寸/裁边变化时重建
+        private int vTrimL = -1, vTrimR = -1, vTrimT = -1, vTrimB = -1;
         private void EnsureValid(int fw, int fh)
         {
-            if (valid != null && validW == fw && validH == fh && validMaskVer == maskVer) return;
+            int tl = TrimL, tr = TrimR, tt = TrimT, tb = TrimB;
+            if (valid != null && validW == fw && validH == fh && validMaskVer == maskVer
+                && vTrimL == tl && vTrimR == tr && vTrimT == tt && vTrimB == tb) return;
             valid = new byte[fw * fh];
             for (int i = 0; i < valid.Length; i++) valid[i] = 1;
+            // 裁掉帧边缘（窗口边框黑线），不参与匹配也不写入画布（四边各自裁各自的宽度）
+            if ((tl > 0 || tr > 0 || tt > 0 || tb > 0) && fw > tl + tr + 8 && fh > tt + tb + 8)
+            {
+                for (int y = 0; y < fh; y++)
+                {
+                    bool edgeRow = y < tt || y >= fh - tb;
+                    if (edgeRow) { for (int x = 0; x < fw; x++) valid[y * fw + x] = 0; }
+                    else
+                    {
+                        for (int x = 0; x < tl; x++) valid[y * fw + x] = 0;
+                        for (int x = 0; x < tr; x++) valid[y * fw + fw - 1 - x] = 0;
+                    }
+                }
+            }
             for (int m = 0; m < masks.Count; m++)
             {
                 MaskRect mk = masks[m];
@@ -556,6 +688,53 @@ namespace MapStitcher
                     for (int x = x0; x < x1; x++) valid[y * fw + x] = 0;
             }
             validW = fw; validH = fh; validMaskVer = maskVer;
+            vTrimL = tl; vTrimR = tr; vTrimT = tt; vTrimB = tb;
+        }
+
+        // 从首帧像素自动检测四边的窗口边框黑线宽度：从最外缘向内，连续的「整条线 ≥96% 像素为近黑（RGB 和 ≤60）」
+        // 就算黑边，最多 24 像素。采集区靠窗口哪一边，黑边就出现在哪一边、宽度也随窗口边框而定，所以四边分别测。
+        // 检测不到就记 0（仍按 EdgeTrim 兜底裁 2 像素）。
+        private void DetectTrim(byte[] frame, int fw, int fh)
+        {
+            if (frame == null) return;
+            int maxT = Math.Min(24, Math.Min(fw, fh) / 8);
+            trimL = DetectEdge(frame, fw, fh, 0, maxT);
+            trimR = DetectEdge(frame, fw, fh, 1, maxT);
+            trimT = DetectEdge(frame, fw, fh, 2, maxT);
+            trimB = DetectEdge(frame, fw, fh, 3, maxT);
+        }
+        // side: 0=左 1=右 2=上 3=下；返回从该边起的连续黑线数
+        private static int DetectEdge(byte[] frame, int fw, int fh, int side, int maxT)
+        {
+            int n = 0;
+            while (n < maxT)
+            {
+                int black = 0, total;
+                if (side == 0 || side == 1)
+                {
+                    int x = side == 0 ? n : fw - 1 - n;
+                    total = fh;
+                    for (int y = 0; y < fh; y++)
+                    {
+                        int i = (y * fw + x) * 3;
+                        if (frame[i] + frame[i + 1] + frame[i + 2] <= 60) black++;
+                    }
+                }
+                else
+                {
+                    int y = side == 2 ? n : fh - 1 - n;
+                    total = fw;
+                    int row = y * fw;
+                    for (int x = 0; x < fw; x++)
+                    {
+                        int i = (row + x) * 3;
+                        if (frame[i] + frame[i + 1] + frame[i + 2] <= 60) black++;
+                    }
+                }
+                if (total <= 0 || black * 100 < total * 96) break;
+                n++;
+            }
+            return n;
         }
 
         public StitchStats AddFrame(IFrameSource src)
@@ -574,6 +753,9 @@ namespace MapStitcher
                 byte[] frame = src.GrabFull(out gw, out gh);
                 st.GrabMs = sg.ElapsedMilliseconds;
                 if (frame == null || gw != fw || gh != fh) { st.Reason = "首帧抓屏失败"; return st; }
+                // 首帧整帧像素里自动检测窗口边框黑线：采集区贴到窗口哪一边，哪一边就有黑边，四边分别量宽度
+                DetectTrim(frame, fw, fh);
+                EnsureValid(fw, fh);   // 用检测到的四边裁边宽度重建有效掩码
                 InitCanvas(frame, valid, fw, fh, st);
             }
             else Place(src, fw, fh, st);
@@ -584,6 +766,7 @@ namespace MapStitcher
             st.OriginX = originX; st.OriginY = originY;
             st.ViewW = fw; st.ViewH = fh;
             st.ViewX = st.PX; st.ViewY = st.PY;
+            st.TrimL = TrimL; st.TrimR = TrimR; st.TrimT = TrimT; st.TrimB = TrimB;
             return st;
         }
 
@@ -737,6 +920,11 @@ namespace MapStitcher
             public int BestHits, BestN;
             public int BestDx, BestDy;
             public long FineTicks;
+            // 沿射线扫描时保留“目前最好的通过候选”（不是第一个通过就停，见 Offer）
+            public bool HaveSel;
+            public int SelX, SelY, SelHits, SelN, SelDx, SelDy;
+            public double SelRatio;
+            public int Expect;   // 期望步长（同轴同向连续走动的上一步），0=没有先验
         }
 
         private static long TicksToMs(long ticks)
@@ -811,7 +999,9 @@ namespace MapStitcher
             return n >= 12 && hits >= n * 0.9;
         }
 
-        // ±1 像素邻域校正 + 细扫确认：从候选点向命中率严格更高的邻格爬坡，95% 即确认
+        // ±1 像素邻域校正 + 细扫确认：从候选点向命中率严格更高的邻格爬坡，95% 即确认。
+        // 「存在水波」没勾（静帧）时不爬坡：就在候选点直接算细扫命中率，严格 ≥95% 才算确认——
+        // 邻域爬坡是为水波晃动做的近似，静帧下它只会把落点从真位置拉偏 1~2px。
         private bool Confirm(SearchCtx c, int px, int py,
                              out int outX, out int outY, out int outHits, out int outN, out double outRatio)
         {
@@ -819,6 +1009,13 @@ namespace MapStitcher
             double br = FineRatio(px, py, out bh, out bn);
             c.FineTries++;
             if (Dbg != null) Dbg.Append("C(" + px + "," + py + ")=" + (br * 100).ToString("F1") + "%[" + bh + "/" + bn + "]");
+            if (!HasRipple)
+            {
+                outX = bx; outY = by; outHits = bh; outN = bn; outRatio = br;
+                if (Dbg != null) Dbg.Append("->(" + bx + "," + by + ")=" + (br * 100).ToString("F1") + "% "
+                    + (br >= FinePassRatio && bn >= FineMinProbes ? "OK(严格) " : "NO "));
+                return br >= FinePassRatio && bn >= FineMinProbes;
+            }
             for (int iter = 0; iter < 8; iter++)
             {
                 int nx = bx, ny = by, nh = bh, nn = bn;
@@ -842,76 +1039,194 @@ namespace MapStitcher
             return br >= FinePassRatio && bn >= FineMinProbes;
         }
 
-        // 粗扫命中后立刻做 ±1 邻域校正 + 细扫；细扫不过就继续往下扫（平坦纹理上 14 个探针很容易误命中）
-        private bool TryCandidate(SearchCtx c, int dx, int dy)
+        // 评估一个候选：粗扫 → 中门 → ±1 邻域校正 + 细扫确认（细扫不过就记下最好成绩继续往下扫）
+        private bool EvalCandidate(SearchCtx c, int dx, int dy,
+                                   out int cx, out int cy, out int hits, out int n, out double ratio)
         {
+            cx = cy = hits = n = 0; ratio = 0.0;
             if (!TestCoarse(c, dx, dy)) return false;
             if (!MidGate(c.BX + dx, c.BY + dy)) return false;
-            int px = c.BX + dx, py = c.BY + dy;
-            int cX, cY, h, n;
-            double r;
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            bool ok = Confirm(c, px, py, out cX, out cY, out h, out n, out r);
+            bool ok = Confirm(c, c.BX + dx, c.BY + dy, out cx, out cy, out hits, out n, out ratio);
             c.FineTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
-            if (!ok)
+            if (!ok && ratio > c.BestRatio) { c.BestRatio = ratio; c.BestHits = hits; c.BestN = n; c.BestDx = dx; c.BestDy = dy; }
+            return ok;
+        }
+
+        private static void ResetSel(SearchCtx c)
+        {
+            c.HaveSel = false; c.SelX = c.SelY = c.SelDx = c.SelDy = 0;
+            c.SelHits = c.SelN = 0; c.SelRatio = 0.0;
+        }
+
+        // 沿射线扫描用：候选通过就记下来，不立刻返回。
+        // 命中率更高者胜；差在 0.4% 以内（周期纹理上必然出现多个几乎一样像的假位置）时：
+        // 有步长先验（Expect>0）就选离上一步步长更近的，否则保持先出现的那个。
+        private void Offer(SearchCtx c, int dx, int dy)
+        {
+            int cx, cy, h, n;
+            double r;
+            if (!EvalCandidate(c, dx, dy, out cx, out cy, out h, out n, out r)) return;
+            bool take;
+            if (!c.HaveSel) take = true;
+            else if (r > c.SelRatio + 0.004) take = true;
+            else if (r >= c.SelRatio - 0.004 && c.Expect > 0)
             {
-                if (r > c.BestRatio) { c.BestRatio = r; c.BestHits = h; c.BestN = n; c.BestDx = dx; c.BestDy = dy; }
-                return false;
+                int off = Math.Abs(cx - c.BX) + Math.Abs(cy - c.BY);
+                int old = Math.Abs(c.SelX - c.BX) + Math.Abs(c.SelY - c.BY);
+                take = Math.Abs(off - c.Expect) < Math.Abs(old - c.Expect);
             }
-            c.Cx = cX; c.Cy = cY; c.FHits = h; c.FN = n; c.FRatio = r;
+            else take = false;
+            if (take)
+            {
+                c.HaveSel = true;
+                c.SelX = cx; c.SelY = cy; c.SelHits = h; c.SelN = n; c.SelRatio = r;
+                c.SelDx = cx - c.BX; c.SelDy = cy - c.BY;
+            }
+        }
+
+        private static bool CommitSel(SearchCtx c, out int ox, out int oy)
+        {
+            ox = 0; oy = 0;
+            if (!c.HaveSel) return false;
+            c.Cx = c.SelX; c.Cy = c.SelY; c.FHits = c.SelHits; c.FN = c.SelN; c.FRatio = c.SelRatio;
+            ox = c.SelDx; oy = c.SelDy;
             return true;
         }
 
-        // 阶段1/2：先扫上次匹配成功的方向，再扫垂直方向；各从 0 向两侧展开
-        private bool ScanAxis(SearchCtx c, bool primary, out int ox, out int oy)
+// 方向扫描：方向标志只做「优先扫描」——先只扫标志置 1 的方向（1 个方向=射线、相邻 2 个=象限、3 个=半平面），
+// 都是按切比雪夫距离（max(|dx|,|dy|)）由近及远一圈一圈扫；这些方向都没扫到时，再用切比雪夫距离由近及远
+// 扫整个平面兜底（不受方向标志限制）。(0,0)（原地没动）永远最先试。
+        // 每条射线上的候选通过确认（严格：粗扫全中 → 中门 → 候选点直接细扫 ≥95%；水波：±1 邻域爬坡）后
+        // 取命中率最高者，分差 0.4% 以内时用上一步步长挑（周期纹理平局）。
+        private bool ScanRing(SearchCtx c, int r, bool up, bool down, bool left, bool right)
         {
-            ox = 0; oy = 0;
-            int axis = primary ? lastAxis : (lastAxis == 1 ? 2 : 1);
-            if (axis == 0) axis = 1;
-            int sign = axis == 1 ? lastSignX : lastSignY;
-            if (TryCandidate(c, 0, 0)) { c.Mode = primary ? "主轴0" : "垂直轴0"; return true; }
-            for (int t = 1; t <= c.R; t++)
-            {
-                int p = sign * t, q = -sign * t;
-                if (axis == 1)
+            // 环 r 的四条边：上边 dy=-r、下边 dy=+r、左边 dx=-r、右边 dx=+r（角只算一次）
+            if (up)
+                for (int u = -r; u <= r; u++)
                 {
-                    if (TryCandidate(c, p, 0)) { ox = p; c.Mode = primary ? "主轴X" : "垂直轴X"; return true; }
-                    if (TryCandidate(c, q, 0)) { ox = q; c.Mode = primary ? "主轴X" : "垂直轴X"; return true; }
+                    if (u != 0 && !(u < 0 ? left : right)) continue;
+                    Offer(c, u, -r);
+                    if (c.Tested >= c.MaxTested) return false;
                 }
-                else
+            if (down)
+                for (int u = -r; u <= r; u++)
                 {
-                    if (TryCandidate(c, 0, p)) { oy = p; c.Mode = primary ? "主轴Y" : "垂直轴Y"; return true; }
-                    if (TryCandidate(c, 0, q)) { oy = q; c.Mode = primary ? "主轴Y" : "垂直轴Y"; return true; }
+                    if (u != 0 && !(u < 0 ? left : right)) continue;
+                    Offer(c, u, r);
+                    if (c.Tested >= c.MaxTested) return false;
                 }
-                if (c.Tested >= c.MaxTested) break;
-            }
-            return false;
+            if (left)
+                for (int u = -r + 1; u <= r - 1; u++)
+                {
+                    if (u != 0 && !(u < 0 ? up : down)) continue;
+                    Offer(c, -r, u);
+                    if (c.Tested >= c.MaxTested) return false;
+                }
+            if (right)
+                for (int u = -r + 1; u <= r - 1; u++)
+                {
+                    if (u != 0 && !(u < 0 ? up : down)) continue;
+                    Offer(c, r, u);
+                    if (c.Tested >= c.MaxTested) return false;
+                }
+            return true;
         }
 
-        // 阶段3：双轴都失败 -> 全区扫描（按切比雪夫距离由近及远，斜向走位靠它兜底）
-        private bool ScanFull(SearchCtx c, out int ox, out int oy)
+        private bool ScanDirections(SearchCtx c, out int ox, out int oy)
         {
             ox = 0; oy = 0;
-            c.Mode = "全区";
-            int R = c.R;
-            for (int r = 1; r <= R; r++)
+            bool up = dirNeedUp, down = dirNeedDown, left = dirNeedLeft, right = dirNeedRight;
+            int nDir = (up ? 1 : 0) + (down ? 1 : 0) + (left ? 1 : 0) + (right ? 1 : 0);
+            string mode0 = nDir == 0 ? "原地" : ("方向" + PendingDirText());
+            c.Mode = mode0;
+            ResetSel(c);
+            bool sameAsLast = nDir == 1 && ((left && lastAxis == 1 && lastSignX < 0) || (right && lastAxis == 1 && lastSignX > 0)
+                                         || (up && lastAxis == 2 && lastSignY < 0) || (down && lastAxis == 2 && lastSignY > 0));
+            c.Expect = sameAsLast ? lastStepAbs : 0;
+            // 整个平面最多 (2R+1)² 个候选，上限跟着最大偏移走
+            int cap = (2 * c.R + 1) * (2 * c.R + 1);
+            if (c.MaxTested < cap) c.MaxTested = cap;
+            Offer(c, 0, 0);
+            // ① 优先：只扫方向标志置 1 的方向
+            bool more = true;
+            for (int r = 1; r <= c.R && nDir > 0 && more; r++) more = ScanRing(c, r, up, down, left, right);
+            if (nDir > 0 && CommitSel(c, out ox, out oy)) return true;
+            // ② 兜底：优先方向没扫到（或一个方向标志都没有）→ 切比雪夫全平面由近及远扫一遍
+            if (nDir > 0) { c.Mode = mode0 + "→切比雪夫"; ResetSel(c); }
+            else c.Mode = "原地→切比雪夫";
+            c.MaxTested = c.Tested + cap;      // 兜底这一遍有自己的候选预算
+            for (int r = 1; r <= c.R; r++) if (!ScanRing(c, r, true, true, true, true)) break;
+            return CommitSel(c, out ox, out oy);
+        }
+
+        // 宽限扫描：严格 95% 一个都没过时的兜底。方向已经明确（键盘/手柄按着），但画面里有动态/撕裂像素
+        // （横向走动时常见：真位移处细扫只有 85~94%）→ 沿方向射线逐点粗筛（放宽到容许 ~20% 探针不符），
+        // 粗筛过的一律算完整细扫分；候选按自己的偏移取阈值（横向占用「横向拟合%」，其余用「纵向拟合%」），
+        // 过阈值的里挑最高分，且要求它比 20px 以外的任何候选都高出 RelaxMargin 才采用。
+        // （48px 周期砖纹会在 48px 外造出 83~88% 的假峰，用它和真峰的分差把关，假峰过不了。）
+        private bool ScanRelaxed(SearchCtx c, out int ox, out int oy)
+        {
+            ox = 0; oy = 0;
+            bool up = dirNeedUp, down = dirNeedDown, left = dirNeedLeft, right = dirNeedRight;
+            int nDir = (up ? 1 : 0) + (down ? 1 : 0) + (left ? 1 : 0) + (right ? 1 : 0);
+            if (nDir == 0) return false;
+            int R = Math.Min(c.R, Math.Max(8, RelaxMaxStep));
+            // 宽限扫描只在方向射线上（1~4 条射线 + 斜向 45°）逐点算「完整细扫分」。
+            // 不再用粗扫（14 个点）做门控：画面有动态像素时，14 个点里撞上 3 个就会把真位移直接挡掉，
+            // 而且会让后面的「次优峰」把关看不到真正的竞争者（假峰就更容易被放过）。
+            // 射线总共 ≤ 500 个点，每点 500 次比较 ≈ 0.3ms，直接全算最稳。
+            List<int> cdx = new List<int>(), cdy = new List<int>(), cdn = new List<int>();
+            List<double> cr = new List<double>();
+            for (int t = 0; t <= R; t++)
             {
-                for (int dx = -r; dx <= r; dx++)
+                for (int d = 0; d < 9; d++)
                 {
-                    if (dx == 0) continue;   // 两个轴已单独扫过
-                    if (TryCandidate(c, dx, -r)) { ox = dx; oy = -r; return true; }
-                    if (TryCandidate(c, dx, r)) { ox = dx; oy = r; return true; }
-                    if (c.Tested >= c.MaxTested) return false;
-                }
-                for (int dy = -r + 1; dy <= r - 1; dy++)
-                {
-                    if (dy == 0) continue;
-                    if (TryCandidate(c, -r, dy)) { ox = -r; oy = dy; return true; }
-                    if (TryCandidate(c, r, dy)) { ox = r; oy = dy; return true; }
-                    if (c.Tested >= c.MaxTested) return false;
+                    int dx, dy;
+                    if (d == 0) { if (t != 0) continue; dx = 0; dy = 0; }
+                    else if (d == 1) { if (!left) continue; dx = -t; dy = 0; }
+                    else if (d == 2) { if (!right) continue; dx = t; dy = 0; }
+                    else if (d == 3) { if (!up) continue; dx = 0; dy = -t; }
+                    else if (d == 4) { if (!down) continue; dx = 0; dy = t; }
+                    else if (d == 5) { if (!(left && up)) continue; dx = -t; dy = -t; }
+                    else if (d == 6) { if (!(left && down)) continue; dx = -t; dy = t; }
+                    else if (d == 7) { if (!(right && up)) continue; dx = t; dy = -t; }
+                    else { if (!(right && down)) continue; dx = t; dy = t; }
+                    if (t == 0 && d > 0) continue;
+                    int h, n;
+                    double r = FineRatio(c.BX + dx, c.BY + dy, out h, out n);
+                    if (n < 8) continue;
+                    cdx.Add(dx); cdy.Add(dy); cdn.Add(n); cr.Add(r);
                 }
             }
-            return false;
+            if (cdx.Count == 0) return false;
+            // 过各自阈值的候选里挑最高分
+            int bi = -1;
+            for (int i = 0; i < cr.Count; i++)
+            {
+                if (cr[i] < RelaxRatioFor(cdx[i], cdy[i])) continue;
+                if (bi < 0 || cr[i] > cr[bi]) bi = i;
+            }
+            if (bi < 0) return false;
+            // 从最高分点做 ±1 邻域爬坡（Confirm 内部会爬到峰顶），取峰顶成绩
+            int cx, cy, fh, fn;
+            double fr;
+            Confirm(c, c.BX + cdx[bi], c.BY + cdy[bi], out cx, out cy, out fh, out fn, out fr);
+            int fdx = cx - c.BX, fdy = cy - c.BY;
+            double thr = RelaxRatioFor(fdx, fdy);
+            if (fr < thr || fn < FineMinProbes) return false;
+            // 次优：离最终峰顶 ≥ 20px 的候选里最高的完整细扫分（挤在旁边的相邻点不算）
+            double second = 0.0;
+            for (int i = 0; i < cr.Count; i++)
+            {
+                int far = Math.Max(Math.Abs(cdx[i] - fdx), Math.Abs(cdy[i] - fdy));
+                if (far >= 20 && cr[i] > second) second = cr[i];
+            }
+            if (fr < second + RelaxMargin) return false;
+            c.Cx = cx; c.Cy = cy; c.FHits = fh; c.FN = fn; c.FRatio = fr;
+            c.Mode = c.Mode + "宽限" + ((int)Math.Round(thr * 100)).ToString() + "%";
+            ox = fdx; oy = fdy;
+            return true;
         }
 
         // 核心：只抓探针 -> 粗扫 -> ±1 校正 -> 细扫 95% 确认 -> 这时才整屏抓一次导入画布
@@ -937,18 +1252,23 @@ namespace MapStitcher
             System.Diagnostics.Stopwatch swCoarse = System.Diagnostics.Stopwatch.StartNew();
             bool found = false;
             int ox, oy;
+            // 只扫「待扫描标志 = 1」的方向（← → ↑ ↓ 四条射线；标志为 0 的方向不扫）。
+            // (0,0) 原地没动永远最先试。键还按着时界面轮询每 15ms 会把该方向重新置 1；松手后标志
+            // 停到下一次匹配成功才归 0，之后这个方向就不再扫了。
             c.AllowMiss = 0;
-            found = ScanAxis(c, true, out ox, out oy)
-                 || ScanAxis(c, false, out ox, out oy)
-                 || ScanFull(c, out ox, out oy);
-            if (!found && c.Tested < c.MaxTested)
+            found = ScanDirections(c, out ox, out oy);
+            if (!found && HasRipple && c.Tested < c.MaxTested)
             {
-                // 第一轮要求探针全中；确实找不到时再容忍 1 个探针（水波/动画）
+                // 勾了「存在水波」才容许 1 个探针不符再扫一遍（水波会让个别探针像素漂移）
                 c.AllowMiss = 1;
-                found = ScanAxis(c, true, out ox, out oy)
-                     || ScanAxis(c, false, out ox, out oy)
-                     || ScanFull(c, out ox, out oy);
+                found = ScanDirections(c, out ox, out oy);
             }
+            if (!found && HasRipple)
+            {
+                // 宽限拟合：也只有勾了「存在水波」才用（静帧下不用近似，严格匹配不到就不落位，宁缺勿错）
+                found = ScanRelaxed(c, out ox, out oy);
+            }
+            if (!HasRipple && c.Mode.IndexOf("方向") == 0) c.Mode += "严格";
             st.CoarseMs = swCoarse.ElapsedMilliseconds;
             if (Dbg != null) Dbg.Append("BASE(" + bx + "," + by + ") -> ");
             st.FineMs = TicksToMs(c.FineTicks);
@@ -960,8 +1280,8 @@ namespace MapStitcher
             if (!found)
             {
                 st.Reason = "未匹配(粗扫" + c.Tested + " 探针" + coarseCount + "+" + (total - coarseCount) +
-                    " 模式" + c.Mode +
-                    (c.BestN > 0 ? " 最好细扫" + c.BestHits + "/" + c.BestN + "=" + (c.BestRatio * 100).ToString("F0") + "%" : "") + ")";
+                    " 模式" + c.Mode + " 待扫" + PendingDirText() +
+                    (c.BestN > 0 ? " 最好细扫" + c.BestHits + "/" + c.BestN + "=" + (c.BestRatio * 100).ToString("F0") + "%@(" + c.BestDx + "," + c.BestDy + ")" : "") + ")";
                 st.FineTries = c.FineTries;
                 st.FineHits = c.BestHits; st.FineTotal = c.BestN; st.FineRatio = c.BestRatio;
 
@@ -990,8 +1310,29 @@ namespace MapStitcher
             }
 
             System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            // —— 稠密微调：只有勾了「存在水波」才做（静帧下细扫确认的就是精确落点，不需要再近似校准）。
+            // 整帧已经抓到了手里，用整帧像素对画布上的重叠区做一次稠密比对，
+            // 把落点在 ±RefineRadius 像素内校准到与画布内容逐像素对齐。
+            // 原因：细扫只有 500 个探针，画面以沙地这种弱纹理为主时，命中率曲线在真位移附近很平
+            //（±1px 只差 2~4%，探针噪声就有 ±1.5%），沿射线取最高分容易落到真位移旁边 1~3px；
+            // 落下去以后再拿错位的画布当基准，误差就会一帧一帧累积（横向长距离走下来整片错位）。
+            // 稠密比对（采样约 3000 点）±1px 的差别是稳定可见的，且以已写好的画布为基准不会漂。
+            if (HasRipple)
+            {
+                int rdx, rdy;
+                int rHits, rN;
+                double rRatio;
+                if (RefineDense(frame, fw, fh, px, py, out rdx, out rdy, out rHits, out rN, out rRatio))
+                {
+                    st.RefineDX = rdx - px; st.RefineDY = rdy - py; st.RefineRatio = rRatio;
+                    px = rdx; py = rdy;
+                }
+            }
             // 画布不够大时会平移画布并改写 px，位移先记下来（方向先验要用真实帧间位移）
             int ndx = px - bx, ndy = py - by;
+            // 这个方向匹配到了 → 对应「待扫描」标志置 0（之后不再扫这个方向；键若还按着，界面轮询会立刻再置回 1）
+            if (ndx < 0) dirNeedLeft = false; else if (ndx > 0) dirNeedRight = false;
+            if (ndy < 0) dirNeedUp = false; else if (ndy > 0) dirNeedDown = false;
             Ensure(px, py, fw, fh, ref px, ref py);
             int conf = Write(px, py, frame, valid, fw, fh);
             st.WriteMs = sw.ElapsedMilliseconds;
@@ -1000,20 +1341,91 @@ namespace MapStitcher
             st.PX = px; st.PY = py;
             st.Score = ratio; st.OverlapPx = st.FineTotal; st.ConflictPx = conf;
             st.Reason = "拼接成功(" + st.ScanMode + ")";
-            // 更新主轴与方向先验：位移大的方向优先，且记住该方向的正负号
-            if (Math.Abs(st.DX) >= Math.Abs(st.DY))
+            // 更新主轴与方向先验：位移大的方向优先，且记住该方向的正负号与步长（一步没动就不动先验）
+            if (ndx != 0 || ndy != 0)
             {
-                lastAxis = 1;
-                if (st.DX != 0) lastSignX = st.DX > 0 ? 1 : -1;
-            }
-            else
-            {
-                lastAxis = 2;
-                if (st.DY != 0) lastSignY = st.DY > 0 ? 1 : -1;
+                if (Math.Abs(ndx) >= Math.Abs(ndy))
+                {
+                    lastAxis = 1;
+                    if (ndx != 0) { lastSignX = ndx > 0 ? 1 : -1; lastStepAbs = Math.Abs(ndx); }
+                }
+                else
+                {
+                    lastAxis = 2;
+                    if (ndy != 0) { lastSignY = ndy > 0 ? 1 : -1; lastStepAbs = Math.Abs(ndy); }
+                }
             }
             st.Axis = (lastAxis == 1 ? "X" : "Y") + (lastAxis == 1 ? lastSignX : lastSignY);
             lastX = px; lastY = py;
             st.EngineMs = swAll.ElapsedMilliseconds;
+        }
+
+        // 稠密复核/微调：以画布已覆盖的像素为基准，在 (px,py) 的 ±RefineRadius 邻域里按采样格逐点打分，
+        // 取命中率最高的整数偏移。分数相同（差 < 0.05%）时优先离原候选更近的。重叠样本太少时返回 false（保持原落点）。
+        // 采样约 3000 点（步长随画面大小自适应）：对 1280x696 的帧约 3ms，而 ±1px 的差别在几千个点上是很稳的。
+        private bool RefineDense(byte[] frame, int fw, int fh, int px, int py,
+                                 out int ox, out int oy, out int oh, out int on, out double orat)
+        {
+            ox = px; oy = py; oh = 0; on = 0; orat = 0.0;
+            int rad = Math.Max(0, RefineRadius);
+            if (rad <= 0 || frame == null) return false;
+            int step = Math.Max(2, (int)Math.Sqrt((double)fw * fh / 3000.0));
+            // 先用中心偏移量出基准样本数（基准位置也可能有大量未覆盖像素：新开的地图边）
+            int nBase = 0;
+            for (int fy = 0; fy < fh; fy += step)
+            {
+                int cy = py + fy;
+                if (cy < 0 || cy >= canvasH) continue;
+                for (int fx = 0; fx < fw; fx += step)
+                {
+                    if (valid[fy * fw + fx] == 0) continue;
+                    int cx = px + fx;
+                    if (cx < 0 || cx >= canvasW) continue;
+                    if (covered[cy * canvasW + cx] == 0) continue;
+                    nBase++;
+                }
+            }
+            if (nBase < 200) return false;
+            int minN = Math.Max(120, nBase * 3 / 4);   // 有效样本明显变少的偏移（多半是新开地）不参与
+            int bestX = px, bestY = py, bestHits = -1, bestN = 0, bestDist = int.MaxValue;
+            double bestRatio = -1.0;
+            for (int dy = -rad; dy <= rad; dy++)
+                for (int dx = -rad; dx <= rad; dx++)
+                {
+                    int x0 = px + dx, y0 = py + dy;
+                    int hits = 0, n = 0;
+                    for (int fy = 0; fy < fh; fy += step)
+                    {
+                        int cy = y0 + fy;
+                        if (cy < 0 || cy >= canvasH) continue;
+                        int fi0 = fy * fw, ci0 = cy * canvasW;
+                        for (int fx = 0; fx < fw; fx += step)
+                        {
+                            int fi = fi0 + fx;
+                            if (valid[fi] == 0) continue;
+                            int cx = x0 + fx;
+                            if (cx < 0 || cx >= canvasW) continue;
+                            int ci = ci0 + cx;
+                            if (covered[ci] == 0) continue;
+                            n++;
+                            int bi = ci * 3, fj = fi * 3;
+                            if (Math.Abs(canvas[bi] - frame[fj]) <= ColorTol
+                                && Math.Abs(canvas[bi + 1] - frame[fj + 1]) <= ColorTol
+                                && Math.Abs(canvas[bi + 2] - frame[fj + 2]) <= ColorTol) hits++;
+                        }
+                    }
+                    if (n < minN) continue;
+                    double r = (double)hits / n;
+                    int dist = Math.Abs(dx) + Math.Abs(dy);
+                    bool take = false;
+                    if (bestRatio < 0) take = true;
+                    else if (r > bestRatio + 0.0005) take = true;
+                    else if (r >= bestRatio - 0.0005 && dist < bestDist) take = true;
+                    if (take) { bestRatio = r; bestHits = hits; bestN = n; bestX = x0; bestY = y0; bestDist = dist; }
+                }
+            if (bestRatio < 0) return false;
+            ox = bestX; oy = bestY; oh = bestHits; on = bestN; orat = bestRatio;
+            return true;
         }
 
         private void Ensure(int px, int py, int fw, int fh, ref int outX, ref int outY)
@@ -1258,6 +1670,7 @@ namespace MapStitcher
         {
             for (int i = 0; i < Masks.Count; i++)
                 if (Masks[i].Uid == uid) { Masks.RemoveAt(i); break; }
+            if (Masks.Count == 0) this.uid = 1;   // 删光了，序号归 0，下一个重新从「遮罩1」开始
             Redraw();
             if (MasksChanged != null) MasksChanged();
         }
@@ -1267,6 +1680,9 @@ namespace MapStitcher
             Masks.Clear(); Redraw();
             if (MasksChanged != null) MasksChanged();
         }
+
+        // 「清空所有」后遮罩序号归 0：下一个新遮罩重新叫「遮罩1」
+        public void ResetUid() { uid = 1; }
 
         public int NewUid() { return uid++; }
 
@@ -1746,7 +2162,7 @@ namespace MapStitcher
         private NumericUpDown numSample;
         private Button btnStart, btnStop, btnSave, btnClearCanvas, btnAddMask, btnClearAll, btnEdit, btnPerson77, btnRefresh, btnOverlay;
         private ListBox lstMasks;
-        private CheckBox chkAutoFit;
+        private CheckBox chkAutoFit, chkRipple;
         private TextBox txtLog;
         private Label lblStat;
         private CanvasPanel canvas;
@@ -1765,6 +2181,24 @@ namespace MapStitcher
         private double axisAccX, axisAccY;    // 记录“上一次 X/Y 轴变化”用的累计位移
         private string lastMaskSig = "";
 
+        // ---------- 方向输入（键盘 / 手柄）：只读，不装钩子、不注入 ----------
+        // 键盘用 GetAsyncKeyState 轮询（游戏窗口有焦点时也能读到，不拦截、不改变按键行为）
+        // 手柄用 XInput 轮询（15ms 一次，同样只读）
+        private PadBox padBox;
+        private CheckBox chkUseInput;
+        private Label lblInput;
+        private System.Windows.Forms.Timer padTimer;
+        private int[] dirVk = new int[4];        // 自定义绑定的虚拟键码（0=没绑）
+        private ushort[] dirPad = new ushort[4]; // 自定义绑定的手柄按钮位（0=没绑）
+        private int capDir = -1;                 // 正在等用户按键的方向
+        private int dirX, dirY;                  // 当前输入方向（-1/0/1）
+        // 给拼接引擎的方向提示：正在按的方向 + 刚松手后 450ms 的记忆（避免采样正好落在松手之后）
+        private int hintX, hintY;
+        private int lastInputX = 0, lastInputY = 0, lastInputTick = 0;
+        private const int InputMemoryMs = 450;
+        private int padHot = -1;                 // 十字界面上高亮的方向
+        private static readonly string[] DirName = { "上", "下", "左", "右" };
+
         private Stitcher stitcher = new Stitcher();
         private List<WindowInfo> windows = new List<WindowInfo>();
         private IntPtr curHwnd = IntPtr.Zero;
@@ -1777,7 +2211,7 @@ namespace MapStitcher
 
         public MainForm()
         {
-            Text = "MapStitcher —— 游戏画面地图拼接工具";
+            Text = "MapStitcher V" + Stitcher.AppVersion + " —— 游戏画面地图拼接工具";
             Size = new Size(1200, 1180);
             MinimumSize = new Size(1000, 700);
             StartPosition = FormStartPosition.CenterScreen;
@@ -1786,6 +2220,9 @@ namespace MapStitcher
             ForeColor = Color.FromArgb(216, 220, 227);
 
             BuildUi();
+
+            KeyPreview = true;          // 绑定时能收到按键（不装钩子，只在本窗口有焦点时）
+            StartInput();               // 方向输入轮询（键盘 GetAsyncKeyState + 手柄 XInput）
 
             overlay = new OverlayForm();
             overlay.CaptureChanged += delegate { Log("采集区：X=" + overlay.Capture.X + " Y=" + overlay.Capture.Y + " W=" + overlay.Capture.Width + " H=" + overlay.Capture.Height); };
@@ -1798,7 +2235,7 @@ namespace MapStitcher
             checkTimer.Tick += delegate { CheckTarget(); };
             checkTimer.Start();
 
-            Log("就绪。选窗口 → 红框定采集区 → 画橙色遮罩 → 开始。");
+            Log("MapStitcher V" + Stitcher.AppVersion + " 就绪。选窗口 → 红框定采集区 → 画橙色遮罩 → 开始。");
             Log("本次日志文件：" + logPath);
         }
 
@@ -1857,11 +2294,11 @@ namespace MapStitcher
 
             // 参数区域：全部纵向
             GroupBox gp = new GroupBox(); gp.Text = "参数（一般无需改动）";
-            gp.SetBounds(6, 312, 224, 236); gp.ForeColor = Color.FromArgb(138, 180, 248);
+            gp.SetBounds(6, 312, 224, 318); gp.ForeColor = Color.FromArgb(138, 180, 248);
             gp.Controls.Add(Lbl("角色宽度", 12, 26));
-            NumericUpDown tw = Num(84, 22, 66, 124, 4, 512); gp.Controls.Add(tw);
+            NumericUpDown tw = Num(84, 22, 66, 200, 4, 512); gp.Controls.Add(tw);
             gp.Controls.Add(Lbl("角色高度", 12, 56));
-            NumericUpDown th = Num(84, 52, 66, 116, 4, 512); gp.Controls.Add(th);
+            NumericUpDown th = Num(84, 52, 66, 200, 4, 512); gp.Controls.Add(th);
             gp.Controls.Add(Lbl("色彩容差", 12, 86));
             NumericUpDown tol = Num(84, 82, 66, 30, 0, 255); gp.Controls.Add(tol);
             gp.Controls.Add(Lbl("最大偏移", 12, 116));
@@ -1870,14 +2307,57 @@ namespace MapStitcher
             NumericUpDown pr = Num(84, 142, 66, 10, 1, 200); gp.Controls.Add(pr);
             gp.Controls.Add(Lbl("细扫倍数", 12, 176));
             NumericUpDown fm = Num(84, 172, 66, 50, 1, 500); gp.Controls.Add(fm);
+            // 宽限拟合阈值（%）：严格 95% 没过时，横向/纵向各自放宽到这个分数才落位
+            gp.Controls.Add(Lbl("横向拟合%", 8, 206));
+            NumericUpDown fx = Num(84, 202, 66, 90, 50, 100); gp.Controls.Add(fx);
+            gp.Controls.Add(Lbl("纵向拟合%", 8, 236));
+            NumericUpDown fy = Num(84, 232, 66, 90, 50, 100); gp.Controls.Add(fy);
             chkAutoFit = new CheckBox(); chkAutoFit.Text = "画布自动缩放"; chkAutoFit.Checked = true;
-            chkAutoFit.Location = new Point(12, 204); chkAutoFit.AutoSize = true;
+            chkAutoFit.Location = new Point(12, 260); chkAutoFit.AutoSize = true;
             chkAutoFit.CheckedChanged += delegate { ApplyCanvasMode(); };
             gp.Controls.Add(chkAutoFit);
+            // 「存在水波」：勾上才启用 ±1 邻域校正 / 宽限拟合 / 稠密微调（水波晃动会让画面局部像素漂 ±1px）；
+            // 不勾 = 静帧严格模式：粗扫探针必须全部一致 → 直接在候选点细扫，≥95% 才落位。
+            chkRipple = new CheckBox(); chkRipple.Text = "存在水波（±1邻域/宽限拟合）"; chkRipple.Checked = false;
+            chkRipple.Location = new Point(12, 286); chkRipple.AutoSize = true;
+            chkRipple.CheckedChanged += delegate
+            {
+                ApplyParams();
+                Log(chkRipple.Checked
+                    ? "存在水波：已勾选 → 启用 ±1 邻域校正 / 宽限拟合 / 稠密微调（近似拟合）"
+                    : "存在水波：未勾选 → 严格模式（粗扫探针全部一致 → 直接细扫 95%，无 ±1 邻域、无宽限拟合、无稠密微调）");
+            };
+            gp.Controls.Add(chkRipple);
             numRoleW = tw; numRoleH = th; numTol = tol; numMaxOff = mo; numProbe = pr; numFineMult = fm;
+            numFitX = fx; numFitY = fy;
             left.Controls.Add(gp);
 
-            lblStat = new Label(); lblStat.SetBounds(10, 556, 216, 110);
+            // 方向输入（键盘 / 手柄）：十字界面，点某一瓣 → 按一下键盘或手柄键完成绑定；右键清掉绑定
+            GroupBox gi = new GroupBox(); gi.Text = "方向输入（键盘 / 手柄）";
+            gi.SetBounds(6, 634, 224, 190); gi.ForeColor = Color.FromArgb(138, 180, 248);
+            gi.Font = small;
+            padBox = new PadBox();
+            padBox.SetBounds(10, 20, 204, 104);
+            padBox.BackColor = Color.FromArgb(26, 29, 34);
+            padBox.MouseDown += delegate(object s, MouseEventArgs e) { OnPadMouseDown(e); };
+            padBox.Paint += delegate(object s, PaintEventArgs e) { DrawPad(e.Graphics); };
+            gi.Controls.Add(padBox);
+            chkUseInput = new CheckBox(); chkUseInput.Text = "方向输入控制跟随遮罩"; chkUseInput.Checked = true;
+            chkUseInput.Location = new Point(10, 128); chkUseInput.AutoSize = true; chkUseInput.Font = small;
+            chkUseInput.CheckedChanged += delegate
+            {
+                Log(chkUseInput.Checked ? "跟随遮罩改为按方向输入排布（按 WASD / 方向键 / 手柄，十字界面会亮）"
+                                        : "跟随遮罩改回按画面位移判断方向");
+                ApplyInputDirection();
+            };
+            gi.Controls.Add(chkUseInput);
+            lblInput = new Label(); lblInput.SetBounds(10, 150, 204, 34);
+            lblInput.Font = small; lblInput.ForeColor = Color.FromArgb(150, 158, 170);
+            lblInput.Text = "默认 WASD / 方向键 / 手柄十字键 + 左摇杆。点某一瓣可改绑，右键清除。";
+            gi.Controls.Add(lblInput);
+            left.Controls.Add(gi);
+
+            lblStat = new Label(); lblStat.SetBounds(10, 832, 216, 110);
             lblStat.ForeColor = Color.FromArgb(159, 208, 255); lblStat.AutoSize = false; left.Controls.Add(lblStat);
             Controls.Add(left);
 
@@ -1900,7 +2380,7 @@ namespace MapStitcher
             Controls.SetChildIndex(bot, 3);
         }
 
-        private NumericUpDown numRoleW, numRoleH, numTol, numMaxOff, numProbe, numFineMult;
+        private NumericUpDown numRoleW, numRoleH, numTol, numMaxOff, numProbe, numFineMult, numFitX, numFitY;
 
         private static Button Btn(string text, int x, int y, int w, int h)
         {
@@ -1911,7 +2391,7 @@ namespace MapStitcher
         }
         private static Label Lbl(string text, int x, int y)
         {
-            Label l = new Label(); l.Text = text; l.SetBounds(x, y, 60, 22);
+            Label l = new Label(); l.Text = text; l.SetBounds(x, y, 72, 22);
             l.ForeColor = Color.FromArgb(200, 205, 213); return l;
         }
         private static NumericUpDown Num(int x, int y, int w, int val, int min, int max)
@@ -1973,6 +2453,7 @@ namespace MapStitcher
             if (n == 0) return;
             if (followPerson) StopPersonFollow("人物跟随已停止（遮罩已清空）");
             overlay.ClearMasks();
+            overlay.ResetUid();          // 清空后遮罩序号归 0（下一个加的遮罩重新从「遮罩1」开始）
             FeedMasks();
             Log("已清空所有遮罩（" + n + "个）");
         }
@@ -2049,6 +2530,9 @@ namespace MapStitcher
         {
             if (!followPerson) return;
             if (personUids.Count < PersonFollowCount) { StopPersonFollow("人物跟随已停止（遮罩数量变了）"); return; }
+            // 勾了「方向输入控制跟随遮罩」并且正在按方向键/摇杆：方向以输入为准，
+            // 不让画面位移（匹配抖动）把它改回去。
+            if (chkUseInput != null && chkUseInput.Checked && (dirX != 0 || dirY != 0)) return;
             if (dx == 0 && dy == 0) return;
 
             // ① 记录 X / Y 轴变化：累计走够 12px 才认一次，过滤匹配抖动
@@ -2141,6 +2625,250 @@ namespace MapStitcher
             if (s == lastMaskSig) return;
             lastMaskSig = s;
             lock (lockObj) stitcher.SetMasks(list);
+        }
+
+        // ===================== 方向输入（键盘 / 手柄）=====================
+        // 只读：键盘用 GetAsyncKeyState 轮询（游戏窗口有焦点时也能读到），手柄用 XInput 轮询。
+        // 不装键盘钩子、不注册 Raw Input、不注入、不拦截——不会影响游戏本身收到的按键。
+        // 读到的方向用来排布「人物跟随遮罩」的 2×2 方块朝向。
+        private void StartInput()
+        {
+            padTimer = new System.Windows.Forms.Timer();
+            padTimer.Interval = 15;
+            padTimer.Tick += delegate { PollInput(); };
+            padTimer.Start();
+        }
+
+        private bool AsyncDown(int vk) { return (Native.GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+        private void PollInput()
+        {
+            if (padBox == null || padBox.IsDisposed) return;
+            int dx = 0, dy = 0;
+            if (AsyncDown(0x57)) dy -= 1;      // W
+            if (AsyncDown(0x53)) dy += 1;      // S
+            if (AsyncDown(0x41)) dx -= 1;      // A
+            if (AsyncDown(0x44)) dx += 1;      // D
+            if (AsyncDown(0x26)) dy -= 1;      // ↑
+            if (AsyncDown(0x28)) dy += 1;      // ↓
+            if (AsyncDown(0x25)) dx -= 1;      // ←
+            if (AsyncDown(0x27)) dx += 1;      // →
+            for (int i = 0; i < 4; i++)
+            {
+                bool on = dirVk[i] != 0 ? AsyncDown(dirVk[i]) : (dirPad[i] != 0 && PadHas(dirPad[i]));
+                if (!on) continue;
+                if (i == 0) dy -= 1; else if (i == 1) dy += 1;
+                else if (i == 2) dx -= 1; else dx += 1;
+            }
+
+            XInput.STATE st;
+            if (XInput.TryGetState(out st))
+            {
+                ushort b = st.Gamepad.wButtons;
+                if ((b & 0x0001) != 0) dy -= 1;       // 十字键上
+                if ((b & 0x0002) != 0) dy += 1;       // 下
+                if ((b & 0x0004) != 0) dx -= 1;       // 左
+                if ((b & 0x0008) != 0) dx += 1;       // 右
+                if (st.Gamepad.sThumbLY > 14000) dy -= 1;
+                if (st.Gamepad.sThumbLY < -14000) dy += 1;
+                if (st.Gamepad.sThumbLX < -14000) dx -= 1;
+                if (st.Gamepad.sThumbLX > 14000) dx += 1;
+                if (capDir >= 0 && b != 0)
+                {
+                    dirPad[capDir] = b; dirVk[capDir] = 0; capDir = -1;
+                    RefreshInputText();
+                }
+            }
+
+            int nx = Math.Sign(dx), ny = Math.Sign(dy);
+            int hot = ny < 0 ? 0 : ny > 0 ? 1 : nx < 0 ? 2 : nx > 0 ? 3 : -1;
+            if (hot != padHot) { padHot = hot; padBox.Invalidate(); }
+            // 扫描用的 4 个方向「待扫描」标志：按着哪个方向就把它置 1（引擎匹配到后置 0，这里每 15ms 再按回去）。
+            // 不勾「方向输入控制跟随遮罩」也照样生效——方向输入始终决定扫描哪些方向。
+            if (nx != 0 || ny != 0) stitcher.MarkDirectionPressed(nx, ny);
+            if (nx != dirX || ny != dirY)
+            {
+                dirX = nx; dirY = ny;
+                RefreshInputText();
+                ApplyInputDirection();
+            }
+            PushInputHint();
+        }
+
+        // 把方向提示（hintX, hintY）交给拼接引擎，只用于日志显示与旧接口兼容：
+        // 勾了「方向输入控制跟随遮罩」时，按住的方向原样传；松开后 450ms 内沿用最后的方向；
+        // 没勾 / 超时 → 传 (0,0)。扫描用哪条射线只看 4 个「待扫描」标志（见 MarkDirectionPressed）。
+        private void PushInputHint()
+        {
+            int hx = 0, hy = 0;
+            if (chkUseInput != null && chkUseInput.Checked)
+            {
+                if (dirX != 0 || dirY != 0)
+                {
+                    lastInputX = dirX; lastInputY = dirY; lastInputTick = Environment.TickCount;
+                    hx = dirX; hy = dirY;
+                }
+                else if ((lastInputX != 0 || lastInputY != 0) && unchecked(Environment.TickCount - lastInputTick) < InputMemoryMs)
+                {
+                    hx = lastInputX; hy = lastInputY;
+                }
+            }
+            if (hx == hintX && hy == hintY) return;
+            hintX = hx; hintY = hy;
+            lock (lockObj) stitcher.SetInputDirection(hx, hy);
+        }
+
+        // 输入方向 → 跟随遮罩的排布方向（本体在前，跟随者往"来路"方向铺）
+        private void ApplyInputDirection()
+        {
+            if (!chkUseInput.Checked || !followPerson) return;
+            if (dirX == 0 && dirY == 0) return;
+            int d = dirY != 0 ? (dirY < 0 ? DirUp : DirDown) : (dirX < 0 ? DirLeft : DirRight);
+            if (dirX != 0) lastXSign = dirX;
+            if (dirY != 0) lastYSign = dirY;
+            followDir = d;
+            dirAccX = dirAccY = 0; axisAccX = axisAccY = 0;
+            ApplyPersonFollow();
+        }
+
+        private void RefreshInputText()
+        {
+            if (lblInput == null) return;
+            if (capDir >= 0)
+            {
+                lblInput.Text = "请按键盘或手柄上的「" + DirName[capDir] + "」键";
+                return;
+            }
+            string cur = "";
+            if (dirY < 0) cur = "上"; else if (dirY > 0) cur = "下";
+            else if (dirX < 0) cur = "左"; else if (dirX > 0) cur = "右";
+            lblInput.Text = cur.Length > 0
+                ? ("当前方向：" + cur + (chkUseInput.Checked ? "（跟随遮罩已按此方向排布）" : ""))
+                : "默认 WASD / 方向键 / 手柄十字键 + 左摇杆。点某一瓣可改绑，右键清除。";
+        }
+
+        // 十字界面的 5 块（0上 1下 2左 3右 4中心），几何和命中判定共用同一套坐标
+        private Rectangle[] PadLobes()
+        {
+            int w = padBox.ClientSize.Width, h = padBox.ClientSize.Height;
+            int cx = w / 2, cy = h / 2;
+            Rectangle[] r = new Rectangle[5];
+            r[0] = new Rectangle(cx - 23, cy - 52, 46, 34);
+            r[1] = new Rectangle(cx - 23, cy + 18, 46, 34);
+            r[2] = new Rectangle(cx - 58, cy - 17, 34, 46);
+            r[3] = new Rectangle(cx + 24, cy - 17, 34, 46);
+            r[4] = new Rectangle(cx - 23, cy - 17, 46, 34);
+            return r;
+        }
+
+        private int LobeAt(Point p)
+        {
+            Rectangle[] r = PadLobes();
+            for (int i = 0; i < 4; i++)
+            {
+                Rectangle rr = r[i]; rr.Inflate(3, 3);
+                if (rr.Contains(p)) return i;
+            }
+            return -1;
+        }
+
+        private void OnPadMouseDown(MouseEventArgs e)
+        {
+            int i = LobeAt(e.Location);
+            if (i < 0) return;
+            if (e.Button == MouseButtons.Right)
+            {
+                dirVk[i] = 0; dirPad[i] = 0; capDir = -1;
+                Log("已清除「" + DirName[i] + "」的自定义绑定（仍可用 WASD / 方向键 / 手柄）");
+                RefreshInputText(); padBox.Invalidate();
+                return;
+            }
+            capDir = i;
+            RefreshInputText(); padBox.Invalidate();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (capDir >= 0)
+            {
+                dirVk[capDir] = e.KeyValue; dirPad[capDir] = 0;
+                Log("「" + DirName[capDir] + "」绑定到键盘 " + ((Keys)e.KeyValue));
+                capDir = -1;
+                RefreshInputText(); padBox.Invalidate();
+                e.SuppressKeyPress = true;
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
+        private bool PadHas(ushort mask)
+        {
+            XInput.STATE st;
+            if (!XInput.TryGetState(out st)) return false;
+            return (st.Gamepad.wButtons & mask) != 0;
+        }
+
+        private static GraphicsPath RoundRect(Rectangle r, int radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            int d = radius * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        private void DrawPad(Graphics g)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(padBox.BackColor);
+            Rectangle[] r = PadLobes();
+            string[] glyph = { "▲", "▼", "◀", "▶" };
+            using (Font f = new Font("Microsoft YaHei UI", 10f))
+            using (Font fs = new Font("Microsoft YaHei UI", 7f))
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                for (int i = 0; i < 4; i++)
+                {
+                    bool hot = padHot == i;
+                    using (GraphicsPath p = RoundRect(r[i], 7))
+                    {
+                        using (SolidBrush b = new SolidBrush(hot ? Color.FromArgb(205, 30, 30) : Color.FromArgb(45, 49, 56)))
+                            g.FillPath(b, p);
+                        using (Pen pen = new Pen(hot ? Color.FromArgb(255, 130, 130) : Color.FromArgb(72, 80, 94), 1))
+                            g.DrawPath(pen, p);
+                    }
+                    using (SolidBrush tb = new SolidBrush(hot ? Color.White : Color.FromArgb(190, 200, 214)))
+                        g.DrawString(glyph[i], f, tb, r[i], sf);
+                    string tag = dirVk[i] != 0 ? ((Keys)dirVk[i]).ToString() : (dirPad[i] != 0 ? "手柄" : "");
+                    if (tag.Length > 0)
+                        using (SolidBrush tb2 = new SolidBrush(Color.FromArgb(120, 200, 230)))
+                            g.DrawString(tag, fs, tb2, new RectangleF(r[i].X, r[i].Bottom - 14, r[i].Width, 12), sf);
+                }
+                using (GraphicsPath p = RoundRect(r[4], 7))
+                {
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(36, 40, 47)))
+                        g.FillPath(b, p);
+                    using (Pen pen = new Pen(Color.FromArgb(72, 80, 94), 1))
+                        g.DrawPath(pen, p);
+                }
+                if (dirX != 0 || dirY != 0)
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(235, 60, 60)))
+                        g.FillEllipse(b, r[4].X + r[4].Width / 2 - 4, r[4].Y + r[4].Height / 2 - 4, 8, 8);
+            }
+        }
+
+        private class PadBox : Panel
+        {
+            public PadBox()
+            {
+                SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint |
+                         ControlStyles.UserPaint, true);
+            }
         }
 
         
@@ -2277,6 +3005,9 @@ namespace MapStitcher
 
         private void OnFrame(StitchStats st, Bitmap bmp, int ex, int ey)
         {
+            if (st.FrameIndex == 0)
+                Log("帧边缘黑边自动裁除：左" + st.TrimL + " 右" + st.TrimR + " 上" + st.TrimT + " 下" + st.TrimB +
+                    " px（不参与匹配、不写入画布）");
             // 人物跟随：本体不动，后面 3 个遮罩沿轨迹拖着走
             if (st.Placed && followPerson) UpdatePersonFollow(st.DX, st.DY);
 
@@ -2302,7 +3033,8 @@ namespace MapStitcher
                 " | 间隔" + st.WaitMs + "ms 探针抓取" + st.GrabMs + "ms 粗扫" + st.CoarseMs + "ms(" + st.Tested + "候选)" +
                 " 细扫" + st.FineMs + "ms(" + st.FineHits + "/" + st.FineTotal + ")" +
                 " 整帧抓取" + st.FullGrabMs + "ms 写入" + st.WriteMs + "ms" +
-                " 探针" + st.Probes + "+" + st.FineProbes + " 模式" + st.ScanMode +
+                " 探针" + st.Probes + "+" + st.FineProbes + " 模式" + st.ScanMode + " 输入(" + hintX + "," + hintY + ") 待扫" + stitcher.PendingDirText() +
+                (st.Placed ? (" 微调(" + st.RefineDX + "," + st.RefineDY + ") 稠密" + (st.RefineRatio * 100).ToString("F1") + "%") : "") +
                 " 导出" + st.ExportMs + "ms 位图" + st.BitmapMs + "ms 合计" + st.TotalMs + "ms" +
                 (st.Placed ? "" : " 原因:" + st.Reason);
             LogSample(line);
@@ -2350,6 +3082,12 @@ namespace MapStitcher
             stitcher.MaxOffset = (int)numMaxOff.Value;
             stitcher.ProbeCount = (int)numProbe.Value;
             stitcher.FineMultiple = (int)numFineMult.Value;
+            stitcher.RelaxRatioX = (double)numFitX.Value / 100.0;
+            stitcher.RelaxRatioY = (double)numFitY.Value / 100.0;
+            stitcher.HasRipple = chkRipple.Checked;
+            // 横向/纵向拟合% 只在「存在水波」勾选（宽限拟合启用）时有意义
+            numFitX.Enabled = chkRipple.Checked;
+            numFitY.Enabled = chkRipple.Checked;
             ApplyCanvasMode();
         }
 
@@ -2396,6 +3134,7 @@ namespace MapStitcher
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            try { if (padTimer != null) { padTimer.Stop(); padTimer.Dispose(); padTimer = null; } } catch { }
             running = false;
             if (worker != null && worker.IsAlive) worker.Join(1500);
             try { if (logFile != null) { logFile.Flush(); logFile.Dispose(); logFile = null; } } catch { }
@@ -2468,6 +3207,7 @@ namespace MapStitcher
                 int placed = 0, total = 0;
                 int step = 12;
                 int dir = 1;
+                int prevX = -1, prevY = -1;
                 for (int y = 0; y <= H - fh; y += step)
                 {
                     int xStart = dir == 1 ? 0 : W - fw;
@@ -2485,6 +3225,9 @@ namespace MapStitcher
                                 if (inMask) { frame[di] = 230; frame[di+1] = 20; frame[di+2] = 20; }
                                 else { frame[di] = world[si]; frame[di+1] = world[si+1]; frame[di+2] = world[si+2]; }
                             }
+                        // 模拟玩家按方向键：这一帧相对上一帧往哪走，就把那个方向的「待扫描」标志置 1
+                        if (prevX >= 0) st.MarkDirectionPressed(Math.Sign(x - prevX), Math.Sign(y - prevY));
+                        prevX = x; prevY = y;
                         StitchStats s = st.AddFrame(frame, fw, fh);
                         total++;
                         if (s.Placed) placed++;
@@ -2502,8 +3245,10 @@ namespace MapStitcher
                 byte[] cv = st.GetCanvas();
                 int cw = st.CanvasWidth, cch = st.CanvasHeight;
                 int ox = st.OriginX, oy = st.OriginY;
-                for (int my = 0; my < H; my += 6)
-                    for (int mx = 0; mx < W; mx += 6)
+                // 帧边缘 EdgeTrim 像素不参与匹配也不写入画布（裁掉窗口边框黑线），所以只比 [trim .. W-trim) 内的像素
+                int tr = st.EdgeTrim;
+                for (int my = tr; my < H - tr; my += 6)
+                    for (int mx = tr; mx < W - tr; mx += 6)
                     {
                         // 地图坐标 -> 画布坐标 = 地图 - origin
                         int cx = mx - ox, cy = my - oy;
@@ -2520,7 +3265,7 @@ namespace MapStitcher
                     }
                 sb.AppendLine("像素一致性: " + ok + "/" + tot + " = " + (tot > 0 ? ok * 100 / tot : 0) + "%");
 
-                // 斜向走位：主轴/垂直轴都会失败，必须靠全区扫描兜底
+                // 斜向走位：横、竖两个方向标志都置 1 → 顺带扫对角射线
                 Stitcher sd = new Stitcher();
                 sd.ColorTol = 24; sd.MaxOffset = 60; sd.MinOverlap = 800; sd.ProbeCount = 10;
                 sd.SetMasks(new List<MaskRect> {
@@ -2540,12 +3285,13 @@ namespace MapStitcher
                             if (inMask) { frame[di] = 230; frame[di+1] = 20; frame[di+2] = 20; }
                             else { frame[di] = world[si]; frame[di+1] = world[si+1]; frame[di+2] = world[si+2]; }
                         }
+                    if (k > 0) sd.MarkDirectionPressed(1, 1);   // 斜着走：右 + 下
                     StitchStats ds = sd.AddFrame(frame, fw, fh);
                     diagTotal++;
                     if (ds.Placed && ds.PX == 128 + mx0 && ds.PY == 128 + my0) diagOk++;
                     else diagFail += "#" + k + "(" + ds.PX + "," + ds.PY + "/" + ds.ScanMode + ") ";
                 }
-                sb.AppendLine("斜向走位: " + diagOk + "/" + diagTotal + " 帧落位正确（全区扫描兜底）" +
+                sb.AppendLine("斜向走位: " + diagOk + "/" + diagTotal + " 帧落位正确（右+下双方向标志→对角射线）" +
                     (diagFail.Length > 0 ? " 失败: " + diagFail : ""));
                 sb.AppendLine(export != null ? "自检通过（有导出图）" : "自检失败（无导出图）");
             }
@@ -2586,13 +3332,20 @@ namespace MapStitcher
             long sumCoarse = 0, sumFine = 0, sumWrite = 0, sumEngine = 0;
             int maxEngine = 0;
             System.Diagnostics.Stopwatch swTotal = System.Diagnostics.Stopwatch.StartNew();
+            int prevSx = -1, prevSy = -1;
+            int rowDir = 1;
+            int maxSx = ((W - fw) / step) * step;
             for (int sy = 0; sy + fh <= H; sy += step)
             {
-                for (int sx = 0; sx + fw <= W; sx += step)
+                // 蛇形走位：一行往右，下一行接着从右端往左（模拟玩家来回走，不瞬移）
+                for (int k = 0; k * step <= maxSx; k++)
                 {
+                    int sx = rowDir == 1 ? k * step : maxSx - k * step;
                     byte[] frame = new byte[fw * fh * 3];
                     for (int fy = 0; fy < fh; fy++)
                         Array.Copy(world, ((sy + fy) * W + sx) * 3, frame, fy * fw * 3, fw * 3);
+                    if (prevSx >= 0) st.MarkDirectionPressed(Math.Sign(sx - prevSx), Math.Sign(sy - prevSy));
+                    prevSx = sx; prevSy = sy;
                     StitchStats s = st.AddFrame(frame, fw, fh);
                     total++;
                     if (s.Placed) placed++;
@@ -2600,6 +3353,7 @@ namespace MapStitcher
                     sumWrite += s.WriteMs; sumEngine += s.EngineMs;
                     if (s.EngineMs > maxEngine) maxEngine = (int)s.EngineMs;
                 }
+                rowDir = -rowDir;
             }
             swTotal.Stop();
             sb.AppendLine("帧数: " + total + " 拼入: " + placed);
